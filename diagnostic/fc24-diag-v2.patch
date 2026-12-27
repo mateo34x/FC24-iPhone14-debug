@@ -1,0 +1,78 @@
+--- a/dm/gfx/nvn/nvn_mtl.m	2026-12-27 07:54:02.163332143 +0000
++++ b/dm/gfx/nvn/nvn_mtl.m	2026-12-27 07:54:02.167332143 +0000
+@@ -31234,6 +31234,47 @@
+     }
+     return ps;
+ }
++// ---- FC24 diagnostic (off unless DM_FC24_DISPATCH_LOG=<n> or DM_FC24_ISOLATE=<n> is set) ----
++// DM_FC24_DISPATCH_LOG=<n>: logs the first n compute dispatches (fence, segment, key, groups, threadgroup size, call site) and, when a segment's command buffer fails, the dispatches that were in it.
++// DM_FC24_ISOLATE=<n>: for the first n compute dispatches each one is encoded in a command buffer of its own (a forced cut before and after), so a hang names the one kernel instead of a list.
++enum { FC24_RING = 1024 };
++typedef struct { uint64_t seq, fence, caller_off; uint32_t seg, g[3], tg[3], ind_cpu[3]; int has_ind; char key[CBS_KEY]; char mod[24]; } fc24_ent;
++static fc24_ent g_fc24[FC24_RING];
++static uint64_t g_fc24_seq;
++static long fc24_log_n(void) { static long v = -2; if (v == -2) { const char *e = getenv("DM_FC24_DISPATCH_LOG"); v = e ? atol(e) : 0; } return v; }
++static long fc24_isolate(void) { static long v = -2; if (v == -2) { const char *e = getenv("DM_FC24_ISOLATE"); v = e ? atol(e) : 0; } return v; }
++static void fc24_note(NvShader *cs, const p_dispatch *dp, const uint16_t *tg) {
++    if (fc24_log_n() <= 0 && fc24_isolate() <= 0) return;
++    uint32_t n[3] = {0, 0, 0};
++    if (dp->ind && nvn_host_readable(dp->ind, 12)) memcpy(n, (const void *)(uintptr_t)dp->ind, 12);
++    module_t *m = module_of((void *)dp->caller);
++    pthread_mutex_lock(&g_cbs_mu);
++    uint64_t seq = ++g_fc24_seq; fc24_ent *e = &g_fc24[seq % FC24_RING];
++    e->seq = seq; e->fence = g_fence + 1; e->seg = g_seg; e->has_ind = dp->ind != 0;
++    e->g[0] = (uint32_t)dp->x; e->g[1] = (uint32_t)dp->y; e->g[2] = (uint32_t)dp->z;
++    e->tg[0] = tg[0]; e->tg[1] = tg[1]; e->tg[2] = tg[2];
++    memcpy(e->ind_cpu, n, sizeof n);
++    e->caller_off = m ? (uint64_t)(dp->caller - (uint64_t)m->base) : (uint64_t)dp->caller;
++    strlcpy(e->mod, m ? m->name : "?", sizeof e->mod); strlcpy(e->key, cs->key, CBS_KEY);
++    pthread_mutex_unlock(&g_cbs_mu);
++    if (fc24_log_n() > 0 && (long)seq <= fc24_log_n())
++        MLOG("[FC24] dispatch #%llu fence %llu seg %u %s groups %u x %u x %u%s tg %u x %u x %u at %s+%#llx", (unsigned long long)seq, (unsigned long long)e->fence, e->seg, e->key,
++             e->g[0], e->g[1], e->g[2], e->has_ind ? " (indirect: counts as the CPU sees them follow)" : "", e->tg[0], e->tg[1], e->tg[2], e->mod, (unsigned long long)e->caller_off);
++}
++static void fc24_report(uint64_t fence, uint32_t seg) {
++    if (fc24_log_n() <= 0 && fc24_isolate() <= 0) return;
++    pthread_mutex_lock(&g_cbs_mu);
++    uint64_t hi = g_fc24_seq, lo = hi >= FC24_RING ? hi - FC24_RING + 1 : 1; unsigned shown = 0;
++    for (uint64_t s = lo; s <= hi && shown < 48; s++) {
++        const fc24_ent *e = &g_fc24[s % FC24_RING];
++        if (e->seq != s || e->fence != fence || e->seg != seg) continue;
++        MLOG("[RED] [FC24] failed command buffer (fence %llu, segment %u) held dispatch #%llu %s groups %u x %u x %u%s (CPU view of indirect counts %u %u %u) tg %u x %u x %u at %s+%#llx",
++             (unsigned long long)fence, seg, (unsigned long long)e->seq, e->key, e->g[0], e->g[1], e->g[2], e->has_ind ? " indirect" : "", e->ind_cpu[0], e->ind_cpu[1], e->ind_cpu[2],
++             e->tg[0], e->tg[1], e->tg[2], e->mod, (unsigned long long)e->caller_off);
++        shown++;
++    }
++    pthread_mutex_unlock(&g_cbs_mu);
++}
+ static void dispatch_(const p_dispatch *dp) {
+     // An empty direct grid invokes no shader and changes no resources. Metal
+     // rejects it; indirect counts belong to the GPU and are left untouched.
+@@ -31275,6 +31316,7 @@
+     }
+     const uint16_t *tg = cs->rf.tg;
+     if (!tg[0]) { RED_ONCE(29, "compute shader lacks threadgroup size reflection"); return; }
++    fc24_note(cs, dp, tg);
+     // A store the shader makes on its very first invocation only, before the others run on the Switch: the build takes it out of the shader (dmsh_rewrite.py first_store), as Apple's GPUs start workgroups in no order
+     if (dp->ind || (dp->x && dp->y && dp->z)) for (int i = 0; i < cs->rf.nfirst; i++)
+         storage_initial_store(&S.ssbo[5][cs->rf.first[i].reg], cs->rf.first[i].word, cs->rf.first[i].value);
+@@ -31341,7 +31383,11 @@
+ // (ndve_engine_dispatch, up_mfx_encode return early): left waiting, its copy came after the next pass, which may read the other side. Not while a draw's pass is open (a dispatch
+ // that encoded nothing: its notes are the pass's, copied when it ends)
+ static void dispatch(const p_dispatch *dp) {
++    long fc24_iso = fc24_isolate();
++    int fc24_cut = fc24_iso > 0 && (long)g_fc24_seq < fc24_iso && !g_enc;   // FC24 diagnostic: this dispatch gets a command buffer of its own
++    if (fc24_cut) sub_cut_(1);
+     dispatch_(dp);
++    if (fc24_cut && !g_enc) sub_cut_(1);
+     if (g_nbcp && !g_enc) bcp_flush();
+     if (g_nua_pend && !g_enc) ua_flush(0);
+ }
+@@ -33885,6 +33931,7 @@
+         gpu_tag_done(f, cb.GPUStartTime, cb.GPUEndTime);
+         if (sc) { if (k < SEG_CLK_N) { atomic_store(&sc->t[k][0], gpu_s_guest_ns(cb.GPUStartTime)); atomic_store(&sc->t[k][1], gpu_s_guest_ns(cb.GPUEndTime)); } seg_clk_put(sc); }
+         if (cb.error) { atomic_store(&g_last_commit_error, 1); static int k; if (k++ < 8) MLOG("[RED] segment command buffer execution error: %s", cb.error.description.UTF8String); res_top_once(cb.error); }
++        if (cb.error) { cbs_fly_report(cbs_fence); fc24_report(cbs_fence, k); }   // FC24 diagnostic
+         char where[64]; snprintf(where, sizeof where, "fence %llu, segment %u", (unsigned long long)cbs_fence, k); cbs_feedback(cbs, cb.error, where);
+         gpu_lost_check(cb.error, "segment");
+     }];
