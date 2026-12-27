@@ -33,9 +33,10 @@ BASE="$APP/target/engine-sync/base-next"
 chain="$(sed -n 's/.*DMSH_CHAIN "\([0-9a-f]*\)".*/\1/p' "$BASE/dm/gfx/nvn/dmsh_chain.h")"
 [[ "$chain" == "$EXPECT_CHAIN" ]] || die "base chain $chain != $EXPECT_CHAIN"
 # Apply ONLY the exact user patch. Allow line offsets, not context fuzz or rejects.
-(cd "$BASE" && patch -p1 --dry-run --batch --forward -F 0 < "$PATCH") 2>&1 | tee "$OUT/patch-dry-run.log"
-(cd "$BASE" && patch -p1 --batch --forward -F 0 < "$PATCH") 2>&1 | tee "$OUT/patch-apply.log"
-[[ -z "$(find "$BASE" \( -name '*.rej' -o -name '*.orig' \) -print -quit)" ]] || die "patch leftovers; stop"
+(cd "$BASE" && patch -p1 --dry-run --batch --forward --no-backup-if-mismatch -F 0 < "$PATCH") 2>&1 | tee "$OUT/patch-dry-run.log"
+(cd "$BASE" && patch -p1 --batch --forward --no-backup-if-mismatch -F 0 < "$PATCH") 2>&1 | tee "$OUT/patch-apply.log"
+leftovers="$(find "$BASE" \( -name '*.rej' -o -name '*.orig' \) -print)"
+[[ -z "$leftovers" ]] || { printf '%s\n' "$leftovers" >&2; die "patch leftovers; stop"; }
 echo "Official base and exact diagnostic patch verified." | tee "$OUT/preflight-ok.txt"
 if [[ "${1:-}" == --preflight-only ]]; then exit 0; fi
 # No substitutes for missing maintainer inputs; no bypass of official checks.
